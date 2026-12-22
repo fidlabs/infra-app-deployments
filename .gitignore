@@ -1,0 +1,13 @@
+# Secrets and local config
+.env
+.env.*
+*.pem
+*.key
+
+# Local tooling
+node_modules/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
