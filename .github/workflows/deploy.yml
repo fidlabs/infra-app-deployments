@@ -1,0 +1,93 @@
+name: Deploy to production
+run-name: "Deploy ${{ inputs.app }} ${{ inputs.version }} to production by ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "Application (folder in apps/)"
+        type: choice
+        options:
+          - fpv-indexer
+      version:
+        description: "Image version without v, e.g. 2.2.3"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.app }}-production
+  cancel-in-progress: false
+
+jobs:
+  # The only way to deploy to production. Validates the request before a job enters an
+  # environment, because the environment decides which AWS role the deploy job gets
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.check.outputs.app }}
+      version: ${{ steps.check.outputs.version }}
+      environment: ${{ steps.check.outputs.environment }}
+      ecr_repository: ${{ steps.check.outputs.ecr_repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: apps
+          persist-credentials: false
+
+      - name: Check request
+        id: check
+        env:
+          REF: ${{ github.ref }}
+          APP: ${{ inputs.app }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$REF" != refs/heads/main ]; then
+            echo "::error::Deploy can only be triggered from main (got: $REF)."
+            exit 1
+          fi
+          if [[ ! "$APP" =~ ^[a-z0-9][a-z0-9-]*$ ]] || [ ! -f "apps/$APP/app.yml" ]; then
+            echo "::error::Unknown app '$APP'"
+            exit 1
+          fi
+          # Release versions only: pr-* images go to staging through Deploy pull request to staging
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Expected a release version without v (e.g. 2.2.3), got: $VERSION"
+            exit 1
+          fi
+          ecr_repository=$(yq '.ecr_repository' "apps/$APP/app.yml")
+          if [[ -z "$ecr_repository" || "$ecr_repository" == null ]]; then
+            echo "::error::apps/$APP/app.yml must define ecr_repository"
+            exit 1
+          fi
+
+          {
+            echo "app=$APP"
+            echo "version=$VERSION"
+            echo "environment=production"
+            echo "ecr_repository=$ecr_repository"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deploy $APP $VERSION to production" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: ${{ needs.prepare.outputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # OIDC token for the AWS role
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Deploy ${{ needs.prepare.outputs.app }} ${{ needs.prepare.outputs.version }} to ${{ needs.prepare.outputs.environment }}
+        uses: ./.github/actions/deploy
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          environment: ${{ needs.prepare.outputs.environment }}
+          ecr-repository: ${{ needs.prepare.outputs.ecr_repository }}
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}

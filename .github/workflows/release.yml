@@ -1,0 +1,178 @@
+name: Build and deploy release
+run-name: "Build ${{ github.event.client_payload.app || inputs.app }} ${{ github.event.client_payload.tag || inputs.version }} (${{ github.event_name }})"
+
+on:
+  repository_dispatch:
+    types: [app-release]
+  # Manual fallback: rebuild any released version
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "Application"
+        type: choice
+        options:
+          - fpv-indexer
+      version:
+        description: "Release version, e.g. 2.2.3"
+        required: true
+        type: string
+      deploy_environment:
+        description: "Deploy after build"
+        type: choice
+        options:
+          - none
+          - staging
+        default: staging
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.client_payload.app || inputs.app }}
+  cancel-in-progress: false
+
+env:
+  ECR_REGISTRY: public.ecr.aws/f4h6r4m9
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.ref.outputs.app }}
+      tag: ${{ steps.ref.outputs.tag }}
+      version: ${{ steps.ref.outputs.version }}
+      source_repo: ${{ steps.ref.outputs.source_repo }}
+      source_sha: ${{ steps.verify.outputs.sha }}
+      ecr_repository: ${{ steps.ref.outputs.ecr_repository }}
+      deploy_environment: ${{ steps.ref.outputs.deploy_environment }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: apps
+
+      - name: Resolve app and version
+        id: ref
+        env:
+          APP: ${{ github.event.client_payload.app || inputs.app }}
+          RAW_VERSION: ${{ github.event.client_payload.tag || inputs.version }}
+          DEPLOY_ENV: ${{ github.event_name == 'repository_dispatch' && 'staging' || inputs.deploy_environment }}
+        run: |
+          if [[ ! "$APP" =~ ^[a-z0-9][a-z0-9-]*$ ]] || [ ! -f "apps/$APP/app.yml" ] || [ ! -f "apps/$APP/Dockerfile" ]; then
+            echo "::error::Unknown app '$APP': expected apps/$APP/app.yml and apps/$APP/Dockerfile"
+            exit 1
+          fi
+
+          version="${RAW_VERSION#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Expected a semantic version, got: $RAW_VERSION"
+            exit 1
+          fi
+
+          source_repo=$(yq '.source_repo' "apps/$APP/app.yml")
+          ecr_repository=$(yq '.ecr_repository' "apps/$APP/app.yml")
+          if [[ -z "$source_repo" || "$source_repo" == null || -z "$ecr_repository" || "$ecr_repository" == null ]]; then
+            echo "::error::apps/$APP/app.yml must define source_repo and ecr_repository"
+            exit 1
+          fi
+
+          {
+            echo "app=$APP"
+            echo "tag=v$version"
+            echo "version=$version"
+            echo "source_repo=$source_repo"
+            echo "ecr_repository=$ecr_repository"
+            echo "deploy_environment=$DEPLOY_ENV"
+          } >> "$GITHUB_OUTPUT"
+
+      # Only a published release whose commit is on the app's main branch can be built
+      - name: Verify release
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO: ${{ steps.ref.outputs.source_repo }}
+          TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          draft=$(gh api "repos/$SOURCE_REPO/releases/tags/$TAG" --jq .draft) || {
+            echo "::error::$SOURCE_REPO has no published release $TAG"
+            exit 1
+          }
+          if [ "$draft" != false ]; then
+            echo "::error::Release $TAG is a draft"
+            exit 1
+          fi
+          sha=$(gh api "repos/$SOURCE_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha)
+          status=$(gh api "repos/$SOURCE_REPO/compare/main...$sha" --jq .status)
+          if [[ "$status" != identical && "$status" != behind ]]; then
+            echo "::error::$TAG ($sha) is not on main of $SOURCE_REPO (status: $status)"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # Published versions are never overwritten; to deploy an existing one use the Deploy workflow
+      - name: Require a new image version
+        env:
+          REPOSITORY: f4h6r4m9/${{ steps.ref.outputs.ecr_repository }}
+          VERSION: ${{ steps.ref.outputs.version }}
+        run: |
+          token=$(curl -fsS https://public.ecr.aws/token/ | jq -r .token)
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $token" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://public.ecr.aws/v2/$REPOSITORY/manifests/$VERSION")
+          case "$code" in
+            404) ;;
+            200) echo "::error::$REPOSITORY:$VERSION already exists. Use the Deploy workflow to deploy it."; exit 1 ;;
+            *) echo "::error::Could not check $REPOSITORY:$VERSION in ECR (HTTP $code)"; exit 1 ;;
+          esac
+
+  build-and-publish:
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: build
+    permissions:
+      contents: read
+      id-token: write # OIDC token for the AWS role
+    steps:
+      - name: Check out deployment files
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: deployments
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            apps/${{ needs.prepare.outputs.app }}
+
+      - name: Build ${{ needs.prepare.outputs.app }} ${{ needs.prepare.outputs.version }}
+        uses: ./deployments/.github/actions/build-image
+        with:
+          app: ${{ needs.prepare.outputs.app }}
+          source-repository: ${{ needs.prepare.outputs.source_repo }}
+          source-sha: ${{ needs.prepare.outputs.source_sha }}
+          image: ${{ env.ECR_REGISTRY }}/${{ needs.prepare.outputs.ecr_repository }}
+          tag: ${{ needs.prepare.outputs.version }}
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          cache-scope: ${{ needs.prepare.outputs.app }}
+
+  deploy:
+    needs: [prepare, build-and-publish]
+    if: ${{ needs.prepare.outputs.deploy_environment != 'none' }}
+    runs-on: ubuntu-latest
+    environment: ${{ needs.prepare.outputs.deploy_environment }}
+    permissions:
+      contents: read
+      id-token: write # OIDC token for the AWS role
+    concurrency:
+      group: deploy-${{ needs.prepare.outputs.app }}-${{ needs.prepare.outputs.deploy_environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions
+
+      - name: Deploy ${{ needs.prepare.outputs.app }} ${{ needs.prepare.outputs.version }} to ${{ needs.prepare.outputs.deploy_environment }}
+        uses: ./.github/actions/deploy
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          environment: ${{ needs.prepare.outputs.deploy_environment }}
+          ecr-repository: ${{ needs.prepare.outputs.ecr_repository }}
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}

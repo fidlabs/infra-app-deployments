@@ -1,0 +1,4 @@
+# Source repository built with this app's Dockerfile (checked out at the release tag)
+source_repo: fidlabs/fpv-indexer
+# Repository name in public.ecr.aws/f4h6r4m9/ and the SSM path /<environment>/<ecr_repository>/version
+ecr_repository: fpv-indexer

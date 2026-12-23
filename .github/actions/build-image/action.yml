@@ -1,0 +1,116 @@
+name: Build and push image
+description: >-
+  Builds apps/<app>/Dockerfile from one commit of the application repository and pushes
+  it to public ECR. Shared by release builds and pull request builds, so both produce
+  images the same way. The job needs id-token: write for the AWS role.
+
+inputs:
+  app:
+    required: true
+    description: "Application (folder in apps/)."
+  source-repository:
+    required: true
+    description: "Application repository, e.g. fidlabs/fpv-indexer."
+  source-sha:
+    required: true
+    description: "Full commit SHA to build."
+  image:
+    required: true
+    description: "Image without tag, e.g. public.ecr.aws/f4h6r4m9/fpv-indexer."
+  tag:
+    required: true
+    description: "Image tag to push, e.g. 2.2.4 or pr-12-1a2b3c4."
+  aws-role-arn:
+    required: true
+    description: "IAM role that may push to the ECR repository, assumed through GitHub OIDC."
+  cache-scope:
+    required: true
+    description: "GitHub Actions cache scope the build writes to."
+  cache-from-scopes:
+    required: false
+    description: "Extra cache scopes the build may read from, one per line."
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Check out ${{ inputs.source-repository }}@${{ inputs.source-sha }}
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: ${{ inputs.source-repository }}
+        ref: ${{ inputs.source-sha }}
+        path: source
+        persist-credentials: false
+
+    # The application's .node-version is the single source of the Node.js version
+    - name: Read Node.js version
+      id: node
+      shell: bash
+      run: |
+        if [ ! -f source/.node-version ]; then
+          echo "No .node-version in the source repository"
+          exit 0
+        fi
+        version=$(tr -d '[:space:]' < source/.node-version)
+        version="${version#v}"
+        if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+          echo "::error::Unexpected .node-version: $version"
+          exit 1
+        fi
+        echo "build_arg=NODE_VERSION=$version" >> "$GITHUB_OUTPUT"
+
+    - name: List cache scopes
+      id: cache
+      shell: bash
+      env:
+        SCOPE: ${{ inputs.cache-scope }}
+        FROM_SCOPES: ${{ inputs.cache-from-scopes }}
+      run: |
+        {
+          echo "from<<EOF"
+          echo "type=gha,scope=$SCOPE"
+          while IFS= read -r scope; do
+            [ -n "$scope" ] && echo "type=gha,scope=$scope"
+          done <<< "$FROM_SCOPES"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+      with:
+        role-to-assume: ${{ inputs.aws-role-arn }}
+        role-session-name: build-${{ github.run_id }}
+        mask-aws-account-id: true
+        aws-region: us-east-1
+
+    - name: Login to Amazon ECR
+      uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+      with:
+        mask-password: "true"
+        registry-type: public
+
+    - name: Docker meta
+      id: meta
+      uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+      with:
+        flavor: latest=false
+        images: ${{ inputs.image }}
+        tags: type=raw,value=${{ inputs.tag }}
+        labels: |
+          org.opencontainers.image.source=https://github.com/${{ inputs.source-repository }}
+          org.opencontainers.image.revision=${{ inputs.source-sha }}
+
+    - name: Build, tag and push image
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      with:
+        context: source
+        file: ${{ github.action_path }}/../../../apps/${{ inputs.app }}/Dockerfile
+        push: true
+        build-args: ${{ steps.node.outputs.build_arg }}
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: ${{ steps.cache.outputs.from }}
+        cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope }}

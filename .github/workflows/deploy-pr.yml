@@ -1,0 +1,165 @@
+name: Deploy pull request to staging
+run-name: "Deploy ${{ github.event.client_payload.app }} PR #${{ github.event.client_payload.pr }} to staging by ${{ github.event.client_payload.requested_by }}"
+
+# Staging only. Sent by the application's manual "Deploy PR to staging" workflow:
+#   gh api repos/<org>/infra-app-deployments/dispatches -f event_type=app-pr-deploy \
+#     -f "client_payload[app]=<app>" -f "client_payload[pr]=<number>" \
+#     -f "client_payload[sha]=<head commit>" -f "client_payload[requested_by]=<login>"
+# repository_dispatch always runs this workflow from main. It builds the given commit of an
+# open pull request from the application repository itself (never from a fork) and deploys
+# it as pr-<number>-<sha>. That tag is not a release version, so Deploy refuses it.
+on:
+  repository_dispatch:
+    types: [app-pr-deploy]
+
+permissions:
+  contents: read
+
+env:
+  ECR_REGISTRY: public.ecr.aws/f4h6r4m9
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.pr.outputs.app }}
+      source_repo: ${{ steps.pr.outputs.source_repo }}
+      ecr_repository: ${{ steps.pr.outputs.ecr_repository }}
+      sha: ${{ steps.pr.outputs.sha }}
+      tag: ${{ steps.pr.outputs.tag }}
+      build: ${{ steps.image.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: apps
+          persist-credentials: false
+
+      - name: Resolve pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ github.event.client_payload.app }}
+          PR: ${{ github.event.client_payload.pr }}
+          EXPECTED_SHA: ${{ github.event.client_payload.sha }}
+          REQUESTED_BY: ${{ github.event.client_payload.requested_by }}
+        run: |
+          if [[ ! "$APP" =~ ^[a-z0-9][a-z0-9-]*$ ]] || [ ! -f "apps/$APP/app.yml" ] || [ ! -f "apps/$APP/Dockerfile" ]; then
+            echo "::error::Unknown app '$APP'"
+            exit 1
+          fi
+          if [[ ! "$PR" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Expected a pull request number, got: $PR"
+            exit 1
+          fi
+          # The requesting workflow sends the head it saw; a PR that moved on since is refused
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected a full commit SHA, got: $EXPECTED_SHA"
+            exit 1
+          fi
+
+          source_repo=$(yq '.source_repo' "apps/$APP/app.yml")
+          ecr_repository=$(yq '.ecr_repository' "apps/$APP/app.yml")
+          if [[ -z "$source_repo" || "$source_repo" == null || -z "$ecr_repository" || "$ecr_repository" == null ]]; then
+            echo "::error::apps/$APP/app.yml must define source_repo and ecr_repository"
+            exit 1
+          fi
+
+          read -r state head_repo sha < <(gh api "repos/$source_repo/pulls/$PR" \
+            --jq '[.state, (.head.repo.full_name // "deleted"), .head.sha] | @tsv')
+          if [ "$state" != open ]; then
+            echo "::error::$source_repo#$PR is $state, not open"
+            exit 1
+          fi
+          # Code from forks is never deployed
+          if [ "$head_repo" != "$source_repo" ]; then
+            echo "::error::$source_repo#$PR comes from $head_repo; only branches of $source_repo can be deployed"
+            exit 1
+          fi
+          if [ "$sha" != "$EXPECTED_SHA" ]; then
+            echo "::error::$source_repo#$PR head is $sha, not $EXPECTED_SHA"
+            exit 1
+          fi
+
+          {
+            echo "app=$APP"
+            echo "source_repo=$source_repo"
+            echo "ecr_repository=$ecr_repository"
+            echo "sha=$sha"
+            echo "tag=pr-$PR-${sha:0:7}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deploying $source_repo#$PR at $sha, requested by $REQUESTED_BY" >> "$GITHUB_STEP_SUMMARY"
+
+      # The tag holds the commit, so an existing image is the same build: deploy it again
+      - name: Check for an existing image
+        id: image
+        env:
+          REPOSITORY: f4h6r4m9/${{ steps.pr.outputs.ecr_repository }}
+          TAG: ${{ steps.pr.outputs.tag }}
+        run: |
+          token=$(curl -fsS https://public.ecr.aws/token/ | jq -r .token)
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $token" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://public.ecr.aws/v2/$REPOSITORY/manifests/$TAG")
+          case "$code" in
+            404) echo "build=true" >> "$GITHUB_OUTPUT" ;;
+            200) echo "build=false" >> "$GITHUB_OUTPUT"; echo "$REPOSITORY:$TAG exists, skipping the build" ;;
+            *) echo "::error::Could not check $REPOSITORY:$TAG in ECR (HTTP $code)"; exit 1 ;;
+          esac
+
+  build:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    environment: build
+    permissions:
+      contents: read
+      id-token: write # OIDC token for the AWS role
+    steps:
+      - name: Check out deployment files
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: deployments
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            apps/${{ needs.prepare.outputs.app }}
+
+      # Pull request builds read the release cache but write to their own scope,
+      # so unreviewed code never fills the cache that release builds use
+      - name: Build ${{ needs.prepare.outputs.app }} ${{ needs.prepare.outputs.tag }}
+        uses: ./deployments/.github/actions/build-image
+        with:
+          app: ${{ needs.prepare.outputs.app }}
+          source-repository: ${{ needs.prepare.outputs.source_repo }}
+          source-sha: ${{ needs.prepare.outputs.sha }}
+          image: ${{ env.ECR_REGISTRY }}/${{ needs.prepare.outputs.ecr_repository }}
+          tag: ${{ needs.prepare.outputs.tag }}
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          cache-scope: ${{ needs.prepare.outputs.app }}-pr
+          cache-from-scopes: ${{ needs.prepare.outputs.app }}
+
+  deploy:
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result != 'failure' }}
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write # OIDC token for the AWS role
+    concurrency:
+      group: deploy-${{ needs.prepare.outputs.app }}-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Deploy ${{ needs.prepare.outputs.app }} ${{ needs.prepare.outputs.tag }} to staging
+        uses: ./.github/actions/deploy
+        with:
+          version: ${{ needs.prepare.outputs.tag }}
+          environment: staging
+          ecr-repository: ${{ needs.prepare.outputs.ecr_repository }}
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}
